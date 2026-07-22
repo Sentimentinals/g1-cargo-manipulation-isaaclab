@@ -5,6 +5,7 @@ from __future__ import annotations
 import isaaclab.sim as sim_utils
 import isaaclab.envs.mdp as base_mdp
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg, RigidObjectCfg
+from isaaclab.controllers import DifferentialIKControllerCfg
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
@@ -20,6 +21,7 @@ from isaaclab_physx.physics import PhysxCfg
 from robots.unitree import G129_CFG_WITH_INSPIRE_WHOLEBODY
 
 from . import mdp
+from .actions import InspireHandActionCfg
 
 
 ARM_JOINTS = [
@@ -50,6 +52,14 @@ RIGHT_HAND_JOINTS = [
     "R_ring_.*_joint",
     "R_pinky_.*_joint",
     "R_thumb_.*_joint",
+]
+RIGHT_HAND_MOTOR_GROUPS = [
+    ["R_pinky_proximal_joint", "R_pinky_intermediate_joint"],
+    ["R_ring_proximal_joint", "R_ring_intermediate_joint"],
+    ["R_middle_proximal_joint", "R_middle_intermediate_joint"],
+    ["R_index_proximal_joint", "R_index_intermediate_joint"],
+    ["R_thumb_proximal_pitch_joint", "R_thumb_intermediate_joint", "R_thumb_distal_joint"],
+    ["R_thumb_proximal_yaw_joint"],
 ]
 RIGHT_UPPER_BODY_JOINTS = RIGHT_ARM_JOINTS + RIGHT_HAND_JOINTS
 
@@ -509,6 +519,36 @@ class CanActionsCfg:
 
 
 @configclass
+class CanIkActionsCfg:
+    right_palm = base_mdp.DifferentialInverseKinematicsActionCfg(
+        asset_name="robot",
+        joint_names=RIGHT_ARM_JOINTS,
+        body_name="right_hand_base_link",
+        body_offset=base_mdp.DifferentialInverseKinematicsActionCfg.OffsetCfg(
+            # g1pilot uses a fixed "right_hand_point_contact" frame forward
+            # from the hand. This offset makes the policy command that contact
+            # point instead of the wrist/palm body origin.
+            pos=(0.05, 0.0, 0.0),
+        ),
+        scale=(0.025, 0.025, 0.025, 0.08, 0.08, 0.08),
+        controller=DifferentialIKControllerCfg(
+            command_type="pose",
+            use_relative_mode=True,
+            ik_method="dls",
+            ik_params={"lambda_val": 0.08},
+        ),
+    )
+    right_hand = InspireHandActionCfg(
+        asset_name="robot",
+        joint_groups=RIGHT_HAND_MOTOR_GROUPS,
+        alpha=0.45,
+        max_delta=0.12,
+        open_target=0.12,
+        action_scale=0.88,
+    )
+
+
+@configclass
 class CanObservationsCfg:
     @configclass
     class PolicyCfg(ObsGroup):
@@ -558,37 +598,45 @@ class CanEventsCfg:
 
 @configclass
 class CanRewardsCfg:
-    right_reach = RewTerm(func=mdp.right_hand_reach_reward, weight=4.0, params={"std": 0.22})
-    palm_centering = RewTerm(func=mdp.right_palm_centering_reward, weight=3.0, params={"std": 0.15})
+    right_reach = RewTerm(
+        func=mdp.right_hand_reach_reward,
+        weight=1.5,
+        params={"std": 0.10, "target_distance": 0.10},
+    )
+    palm_centering = RewTerm(
+        func=mdp.right_palm_centering_reward,
+        weight=1.5,
+        params={"target_radius": 0.10, "radial_std": 0.08, "axial_std": 0.07},
+    )
     fingertip_wrap = RewTerm(
         func=mdp.right_fingertip_wrap_reward,
-        weight=35.0,
+        weight=45.0,
         params={
-            "target_radius": CAN_RADIUS + 0.025,
-            "radius_std": 0.045,
-            "axial_half_length": CAN_HEIGHT / 2.0,
-            "axial_std": 0.025,
+            "target_radius": CAN_RADIUS + 0.020,
+            "radius_std": 0.070,
+            "axial_half_length": CAN_HEIGHT / 2.0 + 0.025,
+            "axial_std": 0.060,
         },
     )
     pregrasp_close = RewTerm(
         func=mdp.right_pregrasp_close_reward,
-        weight=8.0,
+        weight=10.0,
         params={
-            "distance_threshold": 0.22,
+            "distance_threshold": 0.18,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
         },
     )
     contact_grasp = RewTerm(
         func=mdp.right_contact_grasp_quality,
-        weight=40.0,
+        weight=80.0,
         params={
-            "force_threshold": 0.03,
-            "force_scale": 2.0,
+            "force_threshold": 0.02,
+            "force_scale": 0.5,
             "min_fingers": 2,
-            "target_radius": CAN_RADIUS + 0.025,
-            "radius_std": 0.045,
-            "axial_half_length": CAN_HEIGHT / 2.0,
-            "axial_std": 0.025,
+            "target_radius": CAN_RADIUS + 0.020,
+            "radius_std": 0.070,
+            "axial_half_length": CAN_HEIGHT / 2.0 + 0.025,
+            "axial_std": 0.060,
         },
     )
     arm_lift_progress = RewTerm(
@@ -596,11 +644,11 @@ class CanRewardsCfg:
         weight=220.0,
         params={
             "target_height": 0.07,
-            "force_threshold": 0.03,
-            "force_scale": 2.0,
+            "force_threshold": 0.02,
+            "force_scale": 0.5,
             "min_fingers": 2,
             "max_palm_distance": 0.18,
-            "min_lift_quality": 0.04,
+            "min_lift_quality": 0.03,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
         },
     )
@@ -632,8 +680,8 @@ class CanRewardsCfg:
         weight=180.0,
         params={
             "minimal_height": 0.04,
-            "force_threshold": 0.03,
-            "min_fingers": 2,
+            "force_threshold": 0.02,
+            "min_fingers": 3,
             "max_palm_distance": 0.18,
             "min_lift_quality": 0.04,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
@@ -643,10 +691,10 @@ class CanRewardsCfg:
         func=mdp.can_ungrasped_lift_penalty,
         weight=-100.0,
         params={
-            "force_threshold": 0.03,
+            "force_threshold": 0.02,
             "min_fingers": 2,
             "max_palm_distance": 0.18,
-            "min_lift_quality": 0.04,
+            "min_lift_quality": 0.03,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
         },
     )
@@ -667,8 +715,8 @@ class CanTerminationsCfg:
         func=mdp.can_contact_lift_success,
         params={
             "minimal_height": 0.055,
-            "force_threshold": 0.03,
-            "min_fingers": 2,
+            "force_threshold": 0.02,
+            "min_fingers": 3,
             "max_palm_distance": 0.18,
             "min_lift_quality": 0.04,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
@@ -702,3 +750,14 @@ class G1CanGraspEnvCfg(ManagerBasedRLEnvCfg):
         )
         self.viewer.eye = (1.8, -1.8, 1.4)
         self.viewer.lookat = (-0.45, -0.12, 0.82)
+
+
+@configclass
+class G1CanGraspIkEnvCfg(G1CanGraspEnvCfg):
+    actions: CanIkActionsCfg = CanIkActionsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        # IK-based actions are smoother and lower-dimensional, so use slightly
+        # longer episodes to let the policy reach, close, then lift.
+        self.episode_length_s = 12.0

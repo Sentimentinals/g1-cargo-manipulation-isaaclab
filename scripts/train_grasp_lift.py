@@ -73,9 +73,13 @@ try:
 
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 
-    from g1_cargo_manipulation import CAN_TASK_ID, TASK_ID
-    from g1_cargo_manipulation.env_cfg import G1CanGraspEnvCfg, G1CrateGraspLiftEnvCfg
-    from g1_cargo_manipulation.ppo_cfg import G1CanGraspPPORunnerCfg, G1CrateLiftPPORunnerCfg
+    from g1_cargo_manipulation import CAN_IK_TASK_ID, CAN_TASK_ID, TASK_ID
+    from g1_cargo_manipulation.env_cfg import G1CanGraspEnvCfg, G1CanGraspIkEnvCfg, G1CrateGraspLiftEnvCfg
+    from g1_cargo_manipulation.ppo_cfg import (
+        G1CanGraspIkPPORunnerCfg,
+        G1CanGraspPPORunnerCfg,
+        G1CrateLiftPPORunnerCfg,
+    )
 
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -84,11 +88,14 @@ try:
     if task_id == CAN_TASK_ID:
         env_cfg = G1CanGraspEnvCfg()
         agent_cfg = G1CanGraspPPORunnerCfg()
+    elif task_id == CAN_IK_TASK_ID:
+        env_cfg = G1CanGraspIkEnvCfg()
+        agent_cfg = G1CanGraspIkPPORunnerCfg()
     elif task_id == TASK_ID:
         env_cfg = G1CrateGraspLiftEnvCfg()
         agent_cfg = G1CrateLiftPPORunnerCfg()
     else:
-        raise ValueError(f"Unsupported task '{task_id}'. Expected '{TASK_ID}' or '{CAN_TASK_ID}'.")
+        raise ValueError(f"Unsupported task '{task_id}'. Expected '{TASK_ID}', '{CAN_TASK_ID}', or '{CAN_IK_TASK_ID}'.")
 
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed

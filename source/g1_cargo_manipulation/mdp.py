@@ -86,7 +86,11 @@ def _right_fingertip_positions(
 
 def _contact_force_norm(env: ManagerBasedRLEnv, sensor_name: str) -> torch.Tensor:
     sensor = env.scene[sensor_name]
-    force_matrix = getattr(sensor.data, "force_matrix_w", None)
+    # A short filtered-force history prevents one-frame contact dropouts from
+    # turning a valid grasp into zero reward while the hand is carrying the can.
+    force_matrix = getattr(sensor.data, "force_matrix_w_history", None)
+    if force_matrix is None:
+        force_matrix = getattr(sensor.data, "force_matrix_w", None)
     forces = _torch(force_matrix) if force_matrix is not None else None
     if forces is None:
         net_forces = getattr(sensor.data, "net_forces_w", None)
@@ -172,11 +176,11 @@ def right_contact_grasp_gate(
     force_threshold: float = 0.25,
     min_fingers: int = 2,
     max_palm_distance: float = 0.18,
-    min_wrap_score: float = 0.35,
-    target_radius: float = 0.058,
-    radius_std: float = 0.045,
-    axial_half_length: float = 0.061,
-    axial_std: float = 0.025,
+    min_wrap_score: float = 0.08,
+    target_radius: float = 0.053,
+    radius_std: float = 0.070,
+    axial_half_length: float = 0.086,
+    axial_std: float = 0.060,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     sensor_cfg: SceneEntityCfg = SceneEntityCfg("hand_frames"),
 ) -> torch.Tensor:
@@ -205,10 +209,10 @@ def right_contact_grasp_quality(
     force_threshold: float = 0.25,
     force_scale: float = 8.0,
     min_fingers: int = 2,
-    target_radius: float = 0.058,
-    radius_std: float = 0.045,
-    axial_half_length: float = 0.061,
-    axial_std: float = 0.025,
+    target_radius: float = 0.053,
+    radius_std: float = 0.070,
+    axial_half_length: float = 0.086,
+    axial_std: float = 0.060,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     sensor_cfg: SceneEntityCfg = SceneEntityCfg("hand_frames"),
 ) -> torch.Tensor:
@@ -219,12 +223,13 @@ def right_contact_grasp_quality(
     palm_score = 1.0 - torch.tanh(palm_distance / 0.18)
 
     forces = right_hand_contact_forces(env)
-    contact_scores = torch.clamp(forces / force_scale, min=0.0, max=1.0)
+    contact_scores = 1.0 - torch.exp(-forces / force_scale)
     contacts = (forces > force_threshold).float()
     thumb_score = contact_scores[:, 0]
     finger_count = torch.sum(contacts[:, 1:], dim=1)
-    finger_force_score = torch.clamp(torch.sum(contact_scores[:, 1:], dim=1) / float(min_fingers), max=1.0)
-    contact_count_score = torch.clamp(finger_count / float(min_fingers), max=1.0)
+    target_fingers = float(max(1, min(min_fingers, 4)))
+    finger_force_score = torch.clamp(torch.sum(contact_scores[:, 1:], dim=1) / target_fingers, max=1.0)
+    contact_count_score = torch.clamp(finger_count / target_fingers, max=1.0)
     wrap_score = _can_fingertip_wrap_geometry(
         env,
         object_cfg=object_cfg,
@@ -234,7 +239,8 @@ def right_contact_grasp_quality(
         axial_half_length=axial_half_length,
         axial_std=axial_std,
     )
-    return palm_score * thumb_score * torch.maximum(contact_count_score, finger_force_score) * wrap_score
+    opposing_score = 0.5 * finger_force_score + 0.5 * contact_count_score
+    return palm_score * thumb_score * opposing_score * (0.25 + 0.75 * wrap_score)
 
 
 def right_hand_closure_score(
@@ -298,25 +304,33 @@ def right_fingertip_to_object(
 def right_hand_reach_reward(
     env: ManagerBasedRLEnv,
     std: float,
+    target_distance: float = 0.085,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     sensor_cfg: SceneEntityCfg = SceneEntityCfg("hand_frames"),
 ) -> torch.Tensor:
     object_: RigidObject = env.scene[object_cfg.name]
     distance = torch.linalg.vector_norm(_right_hand_position(env, sensor_cfg) - _torch(object_.data.root_pos_w), dim=1)
-    return 1.0 - torch.tanh(distance / std)
+    return 1.0 - torch.tanh(torch.abs(distance - target_distance) / std)
 
 
 def right_palm_centering_reward(
     env: ManagerBasedRLEnv,
-    std: float,
+    target_radius: float,
+    radial_std: float,
+    axial_std: float,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     sensor_cfg: SceneEntityCfg = SceneEntityCfg("hand_frames"),
 ) -> torch.Tensor:
     object_: RigidObject = env.scene[object_cfg.name]
     delta = _right_hand_position(env, sensor_cfg) - _torch(object_.data.root_pos_w)
-    lateral_error = torch.linalg.vector_norm(delta[:, :2], dim=1)
-    vertical_error = torch.abs(delta[:, 2])
-    return (1.0 - torch.tanh(lateral_error / std)) * (1.0 - torch.tanh(vertical_error / std))
+    axis = object_axis_observation(env, object_cfg)
+    axis = axis / torch.clamp(torch.linalg.vector_norm(axis, dim=1, keepdim=True), min=1.0e-6)
+    axial_offset = torch.sum(delta * axis, dim=1)
+    radial_vec = delta - axial_offset.unsqueeze(-1) * axis
+    radial_distance = torch.linalg.vector_norm(radial_vec, dim=1)
+    radial_score = 1.0 - torch.tanh(torch.abs(radial_distance - target_radius) / radial_std)
+    axial_score = 1.0 - torch.tanh(torch.abs(axial_offset) / axial_std)
+    return radial_score * axial_score
 
 
 def right_fingertip_reach_reward(
@@ -596,14 +610,15 @@ def can_arm_lift_reward(
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
     )
-    geometric_quality = right_geometric_grasp_quality(
+    contact_gate = right_contact_grasp_gate(
         env,
+        force_threshold=force_threshold,
+        min_fingers=min_fingers,
+        max_palm_distance=max_palm_distance,
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
-        hand_joint_cfg=hand_joint_cfg,
     )
-    grasp_quality = torch.maximum(contact_quality, geometric_quality)
-    grasp_score = torch.clamp(grasp_quality / min_lift_quality, min=0.0, max=1.0)
+    grasp_score = contact_gate.float() * torch.clamp(contact_quality / min_lift_quality, min=0.0, max=1.0)
     object_lift = torch.clamp((object_z - object_initial_z) / target_height, min=0.0, max=1.0)
     palm_lift = torch.clamp((palm_z - object_initial_z) / (target_height + 0.03), min=0.0, max=1.0)
     palm_object_distance = torch.linalg.vector_norm(right_hand - _torch(object_.data.root_pos_w), dim=1)
@@ -642,21 +657,15 @@ def can_ungrasped_lift_penalty(
     sensor_cfg: SceneEntityCfg = SceneEntityCfg("hand_frames"),
     hand_joint_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    contact_quality = right_contact_grasp_quality(
+    grasp_gate = right_contact_grasp_gate(
         env,
         force_threshold=force_threshold,
         min_fingers=min_fingers,
+        max_palm_distance=max_palm_distance,
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
     )
-    geometric_quality = right_geometric_grasp_quality(
-        env,
-        object_cfg=object_cfg,
-        sensor_cfg=sensor_cfg,
-        hand_joint_cfg=hand_joint_cfg,
-    )
-    grasp_quality = torch.maximum(contact_quality, geometric_quality)
-    return object_lift_height(env, object_cfg) * (grasp_quality < min_lift_quality).float()
+    return object_lift_height(env, object_cfg) * (~grasp_gate).float()
 
 
 def can_is_lifted_when_contact_grasped(
@@ -681,14 +690,20 @@ def can_is_lifted_when_contact_grasped(
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
     )
-    geometric_quality = right_geometric_grasp_quality(
+    grasp_gate = right_contact_grasp_gate(
         env,
+        force_threshold=force_threshold,
+        min_fingers=min_fingers,
+        max_palm_distance=max_palm_distance,
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
-        hand_joint_cfg=hand_joint_cfg,
     )
-    grasp_quality = torch.maximum(contact_quality, geometric_quality)
-    return ((object_lift_height(env, object_cfg) > minimal_height) & arm_lifted & (grasp_quality > min_lift_quality)).float()
+    return (
+        (object_lift_height(env, object_cfg) > minimal_height)
+        & arm_lifted
+        & grasp_gate
+        & (contact_quality > min_lift_quality)
+    ).float()
 
 
 def can_contact_lift_success(
