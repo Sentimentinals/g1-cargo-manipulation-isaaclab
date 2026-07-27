@@ -88,6 +88,13 @@ CRATE_CENTER_POS = (
 
 CAN_RADIUS = 0.033
 CAN_HEIGHT = 0.122
+CAN_TRAY_SIZE = (0.26, 0.18, 0.018)
+CAN_TABLE_CENTER_POS = (
+    TABLE_CENTER_POS[0],
+    TABLE_CENTER_POS[1],
+    TABLE_CENTER_POS[2] - CAN_TRAY_SIZE[2] - CRATE_SPAWN_CLEARANCE,
+)
+CAN_TABLE_TOP_Z = CAN_TABLE_CENTER_POS[2] + TABLE_SIZE[2] / 2.0
 CAN_CURRICULUM_STAGES = {
     "easy": {
         "mass": 0.10,
@@ -123,10 +130,15 @@ CAN_CURRICULUM_STAGES = {
         },
     },
 }
-CAN_CENTER_POS = (
+CAN_TRAY_CENTER_POS = (
     TABLE_FRONT_X - 0.06,
     TABLE_CENTER_POS[1] - 0.06,
-    TABLE_TOP_Z + CAN_RADIUS + CRATE_SPAWN_CLEARANCE,
+    CAN_TABLE_TOP_Z + CAN_TRAY_SIZE[2] / 2.0 + CRATE_SPAWN_CLEARANCE,
+)
+CAN_CENTER_POS = (
+    CAN_TRAY_CENTER_POS[0],
+    CAN_TRAY_CENTER_POS[1],
+    CAN_TRAY_CENTER_POS[2] + CAN_TRAY_SIZE[2] / 2.0 + CAN_RADIUS + CRATE_SPAWN_CLEARANCE,
 )
 
 RIGHT_HAND_READY_JOINT_POS = {
@@ -176,6 +188,8 @@ CAN_ASSISTED_PREGRASP_JOINT_POS = {
     "right_shoulder_yaw_joint": 0.75,
     "right_elbow_joint": 1.20,
     "right_wrist_roll_joint": 0.0,
+    # Establish the palm-down grasp orientation before contact. These wrist
+    # values are then held constant throughout the shoulder/elbow lift.
     "right_wrist_pitch_joint": 0.25,
     "right_wrist_yaw_joint": -0.30,
 }
@@ -480,6 +494,20 @@ class G1CrateGraspLiftEnvCfg(ManagerBasedRLEnvCfg):
 
 @configclass
 class G1CanSceneCfg(G1CrateSceneCfg):
+    table = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Table",
+        init_state=AssetBaseCfg.InitialStateCfg(pos=CAN_TABLE_CENTER_POS),
+        spawn=sim_utils.CuboidCfg(
+            size=TABLE_SIZE,
+            collision_props=sim_utils.CollisionPropertiesCfg(
+                collision_enabled=True,
+                contact_offset=0.002,
+                rest_offset=0.0,
+            ),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.42, 0.44, 0.46)),
+        ),
+    )
+
     robot: ArticulationCfg = CAN_ROBOT_CFG.replace(
         prim_path="{ENV_REGEX_NS}/Robot",
         spawn=CAN_ROBOT_CFG.spawn.replace(
@@ -492,6 +520,31 @@ class G1CanSceneCfg(G1CrateSceneCfg):
             rot=(0.0, 0.0, 1.0, 0.0),
             joint_pos=CAN_RIGHT_HAND_START_JOINT_POS,
             joint_vel={".*": 0.0},
+        ),
+    )
+
+    tray = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/CanTray",
+        init_state=AssetBaseCfg.InitialStateCfg(pos=CAN_TRAY_CENTER_POS, rot=(0.0, 0.0, 0.0, 1.0)),
+        spawn=sim_utils.CuboidCfg(
+            size=CAN_TRAY_SIZE,
+            collision_props=sim_utils.CollisionPropertiesCfg(
+                collision_enabled=True,
+                contact_offset=0.001,
+                rest_offset=0.0,
+            ),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(0.18, 0.24, 0.30),
+                metallic=0.15,
+                roughness=0.45,
+            ),
+            physics_material=sim_utils.RigidBodyMaterialCfg(
+                static_friction=1.4,
+                dynamic_friction=1.2,
+                restitution=0.0,
+                friction_combine_mode="max",
+                restitution_combine_mode="min",
+            ),
         ),
     )
 
@@ -636,11 +689,13 @@ class CanIkActionsCfg:
         body_offset=CanGraspIKActionCfg.OffsetCfg(pos=(0.05, 0.0, 0.0)),
         pregrasp_joint_positions=CAN_ASSISTED_PREGRASP_JOINT_POS,
         pregrasp_steps=50,
-        grasp_standoff_distance=0.055,
+        handoff_steps=24,
+        grasp_standoff_distance=0.045,
         max_approach_step=0.010,
-        max_lift_step=0.0020,
-        contact_force_threshold=0.02,
-        stable_contact_steps=3,
+        max_lift_step=0.0015,
+        max_lift_joint_delta=0.55,
+        contact_force_threshold=0.01,
+        stable_contact_steps=2,
         grasp_settle_steps=6,
         policy_rotation_scale=(0.0, 0.0, 0.0),
         scale=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
@@ -660,6 +715,9 @@ class CanIkActionsCfg:
         action_scale=0.22,
         warmup_steps=50,
         auto_grasp=True,
+        close_distance=0.180,
+        full_close_distance=0.085,
+        closed_motor_targets=(0.98, 0.98, 0.98, 0.98, 0.98, 0.88),
     )
 
 
@@ -857,13 +915,6 @@ def apply_can_lift_target(env_cfg: G1CanGraspIkEnvCfg, target_height: float) -> 
 
     success_height = 0.88 * target_height
     env_cfg.actions.right_palm.target_lift_height = target_height
-    # A chest-height lift needs more arm travel than the original 7 cm task.
-    # The bound remains conservative enough to avoid folding the arm through
-    # the torso while allowing the DLS prior to reach roughly 25 cm.
-    env_cfg.actions.right_palm.max_lift_joint_delta = min(
-        0.85,
-        max(0.40, 3.0 * target_height),
-    )
     env_cfg.rewards.arm_lift_progress.params["target_height"] = target_height
     env_cfg.rewards.lift_success.params["minimal_height"] = success_height
     env_cfg.terminations.success.params["minimal_height"] = success_height

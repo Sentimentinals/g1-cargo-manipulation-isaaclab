@@ -144,6 +144,8 @@ try:
         apply_can_lift_target(env_cfg, args.lift_target_height)
         target_cm = round(100.0 * args.lift_target_height)
         agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_lift_{target_cm}cm"
+    if task_id in (CAN_TASK_ID, CAN_IK_TASK_ID):
+        agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_tray"
 
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed

@@ -152,10 +152,19 @@ try:
         if task_id != CAN_IK_TASK_ID:
             raise ValueError("--lift-target-height is only supported by the IK can task.")
         apply_can_lift_target(env_cfg, args.lift_target_height)
+    if task_id in (CAN_TASK_ID, CAN_IK_TASK_ID):
+        agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_{args.curriculum_stage}"
+        if args.lift_target_height is not None:
+            target_cm = round(100.0 * args.lift_target_height)
+            agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_lift_{target_cm}cm"
+        agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_tray"
 
     default_log_root = PROJECT_ROOT / "logs" / "rsl_rl" / agent_cfg.experiment_name
     checkpoint = None if (
-        args.zero_policy or args.sweep_middle or args.sweep_finger_flex or args.sweep_hand_motor is not None
+        args.zero_policy
+        or args.sweep_middle
+        or args.sweep_finger_flex
+        or args.sweep_hand_motor is not None
     ) else (
         args.checkpoint.resolve() if args.checkpoint else _latest_checkpoint(default_log_root)
     )
@@ -182,7 +191,12 @@ try:
 
     env = gym.make(task_id, cfg=env_cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-    if args.zero_policy or args.sweep_middle or args.sweep_finger_flex or args.sweep_hand_motor is not None:
+    if (
+        args.zero_policy
+        or args.sweep_middle
+        or args.sweep_finger_flex
+        or args.sweep_hand_motor is not None
+    ):
         action_dim = env.action_space.shape[-1]
         sweep_values = torch.linspace(-1.0, 1.0, env.unwrapped.num_envs, device=env.unwrapped.device)
 
