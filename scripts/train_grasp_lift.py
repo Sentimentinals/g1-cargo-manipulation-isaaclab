@@ -14,6 +14,25 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ISAACLAB_ROOT = PROJECT_ROOT.parent / "IsaacLab-3.0-beta2"
 DEFAULT_UNITREE_ROOT = PROJECT_ROOT.parent / "unitree_sim_isaaclab"
 
+
+def _sanitize_windows_dll_search_path() -> None:
+    """Remove PATH entries that Windows cannot register as DLL directories."""
+    if os.name != "nt":
+        return
+    accessible_entries = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or "githubdesktop\\bin" in entry.lower():
+            continue
+        try:
+            handle = os.add_dll_directory(entry)
+        except OSError:
+            continue
+        else:
+            handle.close()
+            accessible_entries.append(entry)
+    os.environ["PATH"] = os.pathsep.join(accessible_entries)
+
+
 def _major_version(version_file: Path) -> int | None:
     if not version_file.is_file():
         return None
@@ -30,9 +49,22 @@ parser.add_argument("--max-iterations", type=int, default=2000)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--task", type=str, default=None)
 parser.add_argument("--resume-checkpoint", type=Path, default=None)
+parser.add_argument(
+    "--lift-target-height",
+    type=float,
+    default=None,
+    help="Override the IK can lift distance in meters (for example 0.25 for chest height).",
+)
+parser.add_argument(
+    "--curriculum-stage",
+    choices=("easy", "medium", "full"),
+    default="full",
+    help="Can mass, friction, and reset-pose curriculum. Only affects can tasks.",
+)
 
 # Only AppLauncher may be imported before SimulationApp starts. The Unitree
 # asset module imports USD/pxr transitively and therefore must be loaded later.
+_sanitize_windows_dll_search_path()
 sys.path.insert(0, str(DEFAULT_ISAACLAB_ROOT / "source" / "isaaclab"))
 
 from isaaclab.app import AppLauncher
@@ -74,7 +106,13 @@ try:
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 
     from g1_cargo_manipulation import CAN_IK_TASK_ID, CAN_TASK_ID, TASK_ID
-    from g1_cargo_manipulation.env_cfg import G1CanGraspEnvCfg, G1CanGraspIkEnvCfg, G1CrateGraspLiftEnvCfg
+    from g1_cargo_manipulation.env_cfg import (
+        G1CanGraspEnvCfg,
+        G1CanGraspIkEnvCfg,
+        G1CrateGraspLiftEnvCfg,
+        apply_can_curriculum_stage,
+        apply_can_lift_target,
+    )
     from g1_cargo_manipulation.ppo_cfg import (
         G1CanGraspIkPPORunnerCfg,
         G1CanGraspPPORunnerCfg,
@@ -97,6 +135,16 @@ try:
     else:
         raise ValueError(f"Unsupported task '{task_id}'. Expected '{TASK_ID}', '{CAN_TASK_ID}', or '{CAN_IK_TASK_ID}'.")
 
+    if task_id in (CAN_TASK_ID, CAN_IK_TASK_ID):
+        apply_can_curriculum_stage(env_cfg, args.curriculum_stage)
+        agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_{args.curriculum_stage}"
+    if args.lift_target_height is not None:
+        if task_id != CAN_IK_TASK_ID:
+            raise ValueError("--lift-target-height is only supported by the IK can task.")
+        apply_can_lift_target(env_cfg, args.lift_target_height)
+        target_cm = round(100.0 * args.lift_target_height)
+        agent_cfg.experiment_name = f"{agent_cfg.experiment_name}_lift_{target_cm}cm"
+
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed
     env_cfg.sim.device = args.device
@@ -117,6 +165,10 @@ try:
     print(f"[INFO] Task: {task_id}")
     print(f"[INFO] Environments: {env_cfg.scene.num_envs}")
     print(f"[INFO] Visualizer: {args.visualizer}")
+    if task_id in (CAN_TASK_ID, CAN_IK_TASK_ID):
+        print(f"[INFO] Curriculum stage: {args.curriculum_stage}")
+    if args.lift_target_height is not None:
+        print(f"[INFO] Lift target: {args.lift_target_height:.3f} m")
     print(f"[INFO] Log directory: {log_dir}")
     if args.resume_checkpoint is not None:
         print(f"[INFO] Resume checkpoint: {args.resume_checkpoint.resolve()}")
@@ -126,7 +178,10 @@ try:
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=str(log_dir), device=agent_cfg.device)
     if args.resume_checkpoint is not None:
         runner.load(str(args.resume_checkpoint.resolve()))
-    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+    # The can task contains a deterministic 1.5 s arm-to-pregrasp phase.
+    # Starting at random episode lengths truncates that phase and trains on
+    # invalid partial sequences, so every rollout starts from a complete task.
+    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=False)
     env.close()
 except BaseException:
     traceback.print_exc()

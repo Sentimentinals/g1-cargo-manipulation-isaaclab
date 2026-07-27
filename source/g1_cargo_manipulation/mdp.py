@@ -9,7 +9,7 @@ import torch
 from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import FrameTransformer
-from isaaclab.utils.math import subtract_frame_transforms
+from isaaclab.utils.math import quat_apply, subtract_frame_transforms
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -55,12 +55,12 @@ def object_to_hands(
     return (object_pos.unsqueeze(1) - hand_pos).reshape(env.num_envs, -1)
 
 
-RIGHT_CONTACT_SENSOR_NAMES = (
-    "right_thumb_contact",
-    "right_index_contact",
-    "right_middle_contact",
-    "right_ring_contact",
-    "right_pinky_contact",
+RIGHT_CONTACT_SENSOR_GROUPS = (
+    ("right_thumb_proximal_base_contact", "right_thumb_proximal_contact", "right_thumb_contact"),
+    ("right_index_proximal_contact", "right_index_contact"),
+    ("right_middle_proximal_contact", "right_middle_contact"),
+    ("right_ring_proximal_contact", "right_ring_contact"),
+    ("right_pinky_proximal_contact", "right_pinky_contact"),
 )
 RIGHT_FINGERTIP_START_INDEX = 2
 RIGHT_FINGERTIP_COUNT = 5
@@ -104,7 +104,11 @@ def _contact_force_norm(env: ManagerBasedRLEnv, sensor_name: str) -> torch.Tenso
 
 
 def right_hand_contact_forces(env: ManagerBasedRLEnv) -> torch.Tensor:
-    return torch.stack([_contact_force_norm(env, name) for name in RIGHT_CONTACT_SENSOR_NAMES], dim=-1)
+    finger_forces = []
+    for sensor_group in RIGHT_CONTACT_SENSOR_GROUPS:
+        link_forces = torch.stack([_contact_force_norm(env, name) for name in sensor_group], dim=-1)
+        finger_forces.append(torch.amax(link_forces, dim=-1))
+    return torch.stack(finger_forces, dim=-1)
 
 
 def right_hand_contact_observation(env: ManagerBasedRLEnv, force_scale: float = 20.0) -> torch.Tensor:
@@ -117,16 +121,9 @@ def object_axis_observation(
 ) -> torch.Tensor:
     object_: RigidObject = env.scene[object_cfg.name]
     quat = _torch(object_.data.root_quat_w)
-    qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
-    local_z_axis_w = torch.stack(
-        (
-            2.0 * (qx * qz + qw * qy),
-            2.0 * (qy * qz - qw * qx),
-            1.0 - 2.0 * (qx * qx + qy * qy),
-        ),
-        dim=1,
-    )
-    return local_z_axis_w
+    local_z_axis = torch.zeros_like(object_.data.root_pos_w.torch)
+    local_z_axis[:, 2] = 1.0
+    return quat_apply(quat, local_z_axis)
 
 
 def _can_fingertip_wrap_geometry(
@@ -204,6 +201,15 @@ def right_contact_grasp_gate(
     return thumb_contact & (opposing_finger_count >= min_fingers) & palm_near & (wrap_score > min_wrap_score)
 
 
+def _right_grasp_latched(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Return the persistent grasp state created only by stable real contacts."""
+    try:
+        action = env.action_manager.get_term("right_palm")
+        return action._grasp_latched
+    except (AttributeError, KeyError):
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+
 def right_contact_grasp_quality(
     env: ManagerBasedRLEnv,
     force_threshold: float = 0.25,
@@ -224,9 +230,9 @@ def right_contact_grasp_quality(
 
     forces = right_hand_contact_forces(env)
     contact_scores = 1.0 - torch.exp(-forces / force_scale)
-    contacts = (forces > force_threshold).float()
-    thumb_score = contact_scores[:, 0]
-    finger_count = torch.sum(contacts[:, 1:], dim=1)
+    contacts = forces > force_threshold
+    thumb_contact = contacts[:, 0].float()
+    finger_count = torch.sum(contacts[:, 1:].float(), dim=1)
     target_fingers = float(max(1, min(min_fingers, 4)))
     finger_force_score = torch.clamp(torch.sum(contact_scores[:, 1:], dim=1) / target_fingers, max=1.0)
     contact_count_score = torch.clamp(finger_count / target_fingers, max=1.0)
@@ -239,8 +245,12 @@ def right_contact_grasp_quality(
         axial_half_length=axial_half_length,
         axial_std=axial_std,
     )
-    opposing_score = 0.5 * finger_force_score + 0.5 * contact_count_score
-    return palm_score * thumb_score * opposing_score * (0.25 + 0.75 * wrap_score)
+    # A binary thumb gate matches the physical grasp condition, while the
+    # continuous opposing-finger score still gives PPO a gradient from one
+    # finger toward a stable three-finger opposition.  Force magnitude alone
+    # previously made light but valid contacts almost indistinguishable from 0.
+    opposing_score = 0.35 * finger_force_score + 0.65 * contact_count_score
+    return palm_score * thumb_contact * opposing_score * (0.35 + 0.65 * wrap_score)
 
 
 def right_hand_closure_score(
@@ -393,9 +403,56 @@ def right_pregrasp_close_reward(
     object_: RigidObject = env.scene[object_cfg.name]
     distance = torch.linalg.vector_norm(_right_hand_position(env, sensor_cfg) - _torch(object_.data.root_pos_w), dim=1)
     finger_pos = _torch(robot.data.joint_pos)[:, hand_joint_cfg.joint_ids]
-    closure = torch.mean(torch.clamp(finger_pos, min=0.0), dim=1)
+    closure = torch.clamp(torch.mean(torch.clamp(finger_pos, min=0.0), dim=1) / 0.55, min=0.0, max=1.0)
     near_score = torch.clamp(1.0 - distance / distance_threshold, min=0.0, max=1.0)
-    return near_score * torch.clamp(closure, min=0.0, max=1.0)
+    # Stay open during approach and close only in the pre-grasp region.
+    return near_score * closure - 0.25 * (1.0 - near_score) * closure
+
+
+def reset_right_arm_pregrasp_curriculum(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor,
+    assisted_joint_positions: dict[str, float],
+    start_assisted_fraction: float,
+    end_assisted_fraction: float,
+    curriculum_steps: int,
+    joint_noise: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> None:
+    """Reset a shrinking fraction of environments near a valid pre-grasp.
+
+    Early assisted episodes teach finger opposition and lifting before the
+    sparse contact event is discoverable from arm-down.  The fraction decays
+    during the same run, so later rollouts train the full arm-down sequence.
+    """
+    robot: Articulation = env.scene[asset_cfg.name]
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    else:
+        env_ids = env_ids.to(device=env.device, dtype=torch.long)
+
+    progress = min(float(getattr(env, "common_step_counter", 0)) / max(1, curriculum_steps), 1.0)
+    assisted_fraction = start_assisted_fraction + progress * (end_assisted_fraction - start_assisted_fraction)
+    assisted_env_ids = env_ids[torch.rand(env_ids.shape[0], device=env.device) < assisted_fraction]
+    env.extras.setdefault("log", {})["Curriculum/assisted_pregrasp_fraction"] = assisted_fraction
+    if assisted_env_ids.numel() == 0:
+        return
+
+    joint_ids = asset_cfg.joint_ids
+    joint_pos = _torch(robot.data.default_joint_pos)[assisted_env_ids][:, joint_ids].clone()
+    resolved_names = [robot.joint_names[index] for index in joint_ids]
+    for local_index, joint_name in enumerate(resolved_names):
+        if joint_name in assisted_joint_positions:
+            joint_pos[:, local_index] = assisted_joint_positions[joint_name]
+    if joint_noise > 0.0:
+        joint_pos += (2.0 * torch.rand_like(joint_pos) - 1.0) * joint_noise
+
+    joint_limits = _torch(robot.data.soft_joint_pos_limits)[assisted_env_ids][:, joint_ids]
+    joint_pos = torch.clamp(joint_pos, min=joint_limits[..., 0], max=joint_limits[..., 1])
+    joint_vel = torch.zeros_like(joint_pos)
+    robot.write_joint_position_to_sim_index(position=joint_pos, joint_ids=joint_ids, env_ids=assisted_env_ids)
+    robot.write_joint_velocity_to_sim_index(velocity=joint_vel, joint_ids=joint_ids, env_ids=assisted_env_ids)
+    robot.set_joint_position_target_index(target=joint_pos, joint_ids=joint_ids, env_ids=assisted_env_ids)
 
 
 def dual_hand_reach_reward(
@@ -599,9 +656,7 @@ def can_arm_lift_reward(
 ) -> torch.Tensor:
     object_: RigidObject = env.scene[object_cfg.name]
     object_initial_z = _torch(object_.data.default_root_state)[:, 2] + env.scene.env_origins[:, 2]
-    object_z = _torch(object_.data.root_pos_w)[:, 2]
     right_hand = _right_hand_position(env, sensor_cfg)
-    palm_z = right_hand[:, 2]
     contact_quality = right_contact_grasp_quality(
         env,
         force_threshold=force_threshold,
@@ -618,12 +673,17 @@ def can_arm_lift_reward(
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
     )
-    grasp_score = contact_gate.float() * torch.clamp(contact_quality / min_lift_quality, min=0.0, max=1.0)
+    grasp_latched = _right_grasp_latched(env)
+    grasp_score = torch.where(
+        grasp_latched,
+        torch.ones_like(contact_quality),
+        contact_gate.float() * torch.clamp(contact_quality / min_lift_quality, min=0.0, max=1.0),
+    )
+    object_z = _torch(object_.data.root_pos_w)[:, 2]
     object_lift = torch.clamp((object_z - object_initial_z) / target_height, min=0.0, max=1.0)
-    palm_lift = torch.clamp((palm_z - object_initial_z) / (target_height + 0.03), min=0.0, max=1.0)
     palm_object_distance = torch.linalg.vector_norm(right_hand - _torch(object_.data.root_pos_w), dim=1)
     carry_sync = 1.0 - torch.tanh(palm_object_distance / max_palm_distance)
-    return grasp_score * carry_sync * (0.35 * palm_lift + object_lift)
+    return grasp_score * carry_sync * object_lift
 
 
 def can_uprightness_after_arm_lift(
@@ -682,7 +742,11 @@ def can_is_lifted_when_contact_grasped(
     object_: RigidObject = env.scene[object_cfg.name]
     object_initial_z = _torch(object_.data.default_root_state)[:, 2] + env.scene.env_origins[:, 2]
     palm_z = _right_hand_position(env, sensor_cfg)[:, 2]
-    arm_lifted = (palm_z - object_initial_z) > (0.6 * minimal_height)
+    try:
+        palm_action = env.action_manager.get_term("right_palm")
+        arm_lifted = (palm_z - palm_action._lift_origin_w[:, 2]) > (0.6 * minimal_height)
+    except (AttributeError, KeyError):
+        arm_lifted = (palm_z - object_initial_z) > (0.6 * minimal_height)
     contact_quality = right_contact_grasp_quality(
         env,
         force_threshold=force_threshold,
@@ -698,11 +762,13 @@ def can_is_lifted_when_contact_grasped(
         object_cfg=object_cfg,
         sensor_cfg=sensor_cfg,
     )
+    grasp_confirmed = grasp_gate | _right_grasp_latched(env)
+    quality_confirmed = (contact_quality > min_lift_quality) | _right_grasp_latched(env)
     return (
         (object_lift_height(env, object_cfg) > minimal_height)
         & arm_lifted
-        & grasp_gate
-        & (contact_quality > min_lift_quality)
+        & grasp_confirmed
+        & quality_confirmed
     ).float()
 
 
@@ -925,7 +991,8 @@ def object_dropped(
 ) -> torch.Tensor:
     object_: RigidObject = env.scene[object_cfg.name]
     initial_height = _torch(object_.data.default_root_state)[:, 2] + env.scene.env_origins[:, 2]
-    return _torch(object_.data.root_pos_w)[:, 2] < initial_height - drop_distance
+    dropped = _torch(object_.data.root_pos_w)[:, 2] < initial_height - drop_distance
+    return dropped & (~_right_grasp_latched(env))
 
 
 def object_pushed_away(
@@ -936,4 +1003,4 @@ def object_pushed_away(
     object_: RigidObject = env.scene[object_cfg.name]
     initial_pos = _torch(object_.data.default_root_state)[:, :3] + env.scene.env_origins
     planar_distance = torch.linalg.vector_norm(_torch(object_.data.root_pos_w)[:, :2] - initial_pos[:, :2], dim=1)
-    return planar_distance > max_planar_distance
+    return (planar_distance > max_planar_distance) & (~_right_grasp_latched(env))

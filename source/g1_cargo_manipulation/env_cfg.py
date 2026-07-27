@@ -17,11 +17,12 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab_physx.physics import PhysxCfg
+from isaaclab_physx.sim.schemas import PhysxCollisionPropertiesCfg
 
 from robots.unitree import G129_CFG_WITH_INSPIRE_WHOLEBODY
 
 from . import mdp
-from .actions import InspireHandActionCfg
+from .actions import CanGraspIKActionCfg, InspireHandActionCfg
 
 
 ARM_JOINTS = [
@@ -87,6 +88,41 @@ CRATE_CENTER_POS = (
 
 CAN_RADIUS = 0.033
 CAN_HEIGHT = 0.122
+CAN_CURRICULUM_STAGES = {
+    "easy": {
+        "mass": 0.10,
+        "static_friction": 3.0,
+        "dynamic_friction": 2.5,
+        "pose_range": {
+            "x": (0.0, 0.0),
+            "y": (0.0, 0.0),
+            "pitch": (1.5708, 1.5708),
+            "yaw": (0.0, 0.0),
+        },
+    },
+    "medium": {
+        "mass": 0.20,
+        "static_friction": 2.4,
+        "dynamic_friction": 2.0,
+        "pose_range": {
+            "x": (-0.004, 0.004),
+            "y": (-0.004, 0.004),
+            "pitch": (1.54, 1.60),
+            "yaw": (-0.04, 0.04),
+        },
+    },
+    "full": {
+        "mass": 0.35,
+        "static_friction": 1.8,
+        "dynamic_friction": 1.5,
+        "pose_range": {
+            "x": (-0.008, 0.008),
+            "y": (-0.008, 0.008),
+            "pitch": (1.50, 1.64),
+            "yaw": (-0.08, 0.08),
+        },
+    },
+}
 CAN_CENTER_POS = (
     TABLE_FRONT_X - 0.06,
     TABLE_CENTER_POS[1] - 0.06,
@@ -133,6 +169,30 @@ CAN_RIGHT_HAND_START_JOINT_POS = {
     "R_thumb_intermediate_joint": 0.0,
     "R_thumb_distal_joint": 0.0,
 }
+
+CAN_ASSISTED_PREGRASP_JOINT_POS = {
+    "right_shoulder_pitch_joint": -0.70,
+    "right_shoulder_roll_joint": 0.15,
+    "right_shoulder_yaw_joint": 0.75,
+    "right_elbow_joint": 1.20,
+    "right_wrist_roll_joint": 0.0,
+    "right_wrist_pitch_joint": 0.25,
+    "right_wrist_yaw_joint": -0.30,
+}
+
+# The source Unitree asset uses very stiff finger drives (1000 Nm/rad), which
+# makes contact-rich PPO exploration chatter against the can.  Keep the same
+# robot and joint limits, but use a damped grasping drive for this task only.
+CAN_ROBOT_CFG = G129_CFG_WITH_INSPIRE_WHOLEBODY.replace(
+    actuators={
+        **G129_CFG_WITH_INSPIRE_WHOLEBODY.actuators,
+        "hands": G129_CFG_WITH_INSPIRE_WHOLEBODY.actuators["hands"].replace(
+            stiffness=500.0,
+            damping=25.0,
+            armature=0.005,
+        ),
+    },
+)
 
 
 @configclass
@@ -420,10 +480,10 @@ class G1CrateGraspLiftEnvCfg(ManagerBasedRLEnvCfg):
 
 @configclass
 class G1CanSceneCfg(G1CrateSceneCfg):
-    robot: ArticulationCfg = G129_CFG_WITH_INSPIRE_WHOLEBODY.replace(
+    robot: ArticulationCfg = CAN_ROBOT_CFG.replace(
         prim_path="{ENV_REGEX_NS}/Robot",
-        spawn=G129_CFG_WITH_INSPIRE_WHOLEBODY.spawn.replace(
-            articulation_props=G129_CFG_WITH_INSPIRE_WHOLEBODY.spawn.articulation_props.replace(
+        spawn=CAN_ROBOT_CFG.spawn.replace(
+            articulation_props=CAN_ROBOT_CFG.spawn.articulation_props.replace(
                 fix_root_link=True,
             ),
         ),
@@ -437,7 +497,10 @@ class G1CanSceneCfg(G1CrateSceneCfg):
 
     object = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Object",
-        init_state=RigidObjectCfg.InitialStateCfg(pos=CAN_CENTER_POS, rot=(1.0, 0.0, 0.0, 0.0)),
+        # Isaac Lab 3 uses XYZW quaternion order. Start from identity; the
+        # reset event then applies the 90-degree pitch used for a horizontal
+        # can without composing it with an unintended 180-degree rotation.
+        init_state=RigidObjectCfg.InitialStateCfg(pos=CAN_CENTER_POS, rot=(0.0, 0.0, 0.0, 1.0)),
         spawn=sim_utils.CylinderCfg(
             radius=CAN_RADIUS,
             height=CAN_HEIGHT,
@@ -447,12 +510,16 @@ class G1CanSceneCfg(G1CrateSceneCfg):
                 solver_position_iteration_count=24,
                 solver_velocity_iteration_count=4,
                 max_depenetration_velocity=1.0,
+                linear_damping=0.15,
+                angular_damping=1.0,
             ),
             mass_props=sim_utils.MassPropertiesCfg(mass=0.35),
-            collision_props=sim_utils.CollisionPropertiesCfg(
+            collision_props=PhysxCollisionPropertiesCfg(
                 collision_enabled=True,
                 contact_offset=0.001,
                 rest_offset=0.0,
+                torsional_patch_radius=0.010,
+                min_torsional_patch_radius=0.005,
             ),
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.95, 0.82, 0.18), metallic=0.2),
             physics_material=sim_utils.RigidBodyMaterialCfg(
@@ -468,35 +535,77 @@ class G1CanSceneCfg(G1CrateSceneCfg):
     right_thumb_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/R_thumb_distal",
         update_period=0.0,
-        history_length=3,
+        history_length=64,
         debug_vis=False,
         filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
     )
     right_index_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/R_index_intermediate",
         update_period=0.0,
-        history_length=3,
+        history_length=64,
         debug_vis=False,
         filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
     )
     right_middle_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/R_middle_intermediate",
         update_period=0.0,
-        history_length=3,
+        history_length=64,
         debug_vis=False,
         filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
     )
     right_ring_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/R_ring_intermediate",
         update_period=0.0,
-        history_length=3,
+        history_length=64,
         debug_vis=False,
         filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
     )
     right_pinky_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/R_pinky_intermediate",
         update_period=0.0,
-        history_length=3,
+        history_length=64,
+        debug_vis=False,
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
+    )
+    right_thumb_proximal_base_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/R_thumb_proximal_base",
+        update_period=0.0,
+        history_length=64,
+        debug_vis=False,
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
+    )
+    right_thumb_proximal_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/R_thumb_proximal",
+        update_period=0.0,
+        history_length=64,
+        debug_vis=False,
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
+    )
+    right_index_proximal_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/R_index_proximal",
+        update_period=0.0,
+        history_length=64,
+        debug_vis=False,
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
+    )
+    right_middle_proximal_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/R_middle_proximal",
+        update_period=0.0,
+        history_length=64,
+        debug_vis=False,
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
+    )
+    right_ring_proximal_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/R_ring_proximal",
+        update_period=0.0,
+        history_length=64,
+        debug_vis=False,
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
+    )
+    right_pinky_proximal_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/R_pinky_proximal",
+        update_period=0.0,
+        history_length=64,
         debug_vis=False,
         filter_prim_paths_expr=["{ENV_REGEX_NS}/Object"],
     )
@@ -520,17 +629,21 @@ class CanActionsCfg:
 
 @configclass
 class CanIkActionsCfg:
-    right_palm = base_mdp.DifferentialInverseKinematicsActionCfg(
+    right_palm = CanGraspIKActionCfg(
         asset_name="robot",
         joint_names=RIGHT_ARM_JOINTS,
         body_name="right_hand_base_link",
-        body_offset=base_mdp.DifferentialInverseKinematicsActionCfg.OffsetCfg(
-            # g1pilot uses a fixed "right_hand_point_contact" frame forward
-            # from the hand. This offset makes the policy command that contact
-            # point instead of the wrist/palm body origin.
-            pos=(0.05, 0.0, 0.0),
-        ),
-        scale=(0.025, 0.025, 0.025, 0.08, 0.08, 0.08),
+        body_offset=CanGraspIKActionCfg.OffsetCfg(pos=(0.05, 0.0, 0.0)),
+        pregrasp_joint_positions=CAN_ASSISTED_PREGRASP_JOINT_POS,
+        pregrasp_steps=50,
+        grasp_standoff_distance=0.055,
+        max_approach_step=0.010,
+        max_lift_step=0.0020,
+        contact_force_threshold=0.02,
+        stable_contact_steps=3,
+        grasp_settle_steps=6,
+        policy_rotation_scale=(0.0, 0.0, 0.0),
+        scale=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
         controller=DifferentialIKControllerCfg(
             command_type="pose",
             use_relative_mode=True,
@@ -541,10 +654,12 @@ class CanIkActionsCfg:
     right_hand = InspireHandActionCfg(
         asset_name="robot",
         joint_groups=RIGHT_HAND_MOTOR_GROUPS,
-        alpha=0.45,
-        max_delta=0.12,
-        open_target=0.12,
-        action_scale=0.88,
+        alpha=0.35,
+        max_delta=0.08,
+        open_target=0.0,
+        action_scale=0.22,
+        warmup_steps=50,
+        auto_grasp=True,
     )
 
 
@@ -585,10 +700,10 @@ class CanEventsCfg:
         mode="reset",
         params={
             "pose_range": {
-                "x": (-0.015, 0.015),
-                "y": (-0.015, 0.015),
-                "pitch": (1.35, 1.79),
-                "yaw": (-0.20, 0.20),
+                "x": (-0.008, 0.008),
+                "y": (-0.008, 0.008),
+                "pitch": (1.50, 1.64),
+                "yaw": (-0.08, 0.08),
             },
             "velocity_range": {},
             "asset_cfg": SceneEntityCfg("object"),
@@ -600,17 +715,12 @@ class CanEventsCfg:
 class CanRewardsCfg:
     right_reach = RewTerm(
         func=mdp.right_hand_reach_reward,
-        weight=1.5,
+        weight=1.0,
         params={"std": 0.10, "target_distance": 0.10},
-    )
-    palm_centering = RewTerm(
-        func=mdp.right_palm_centering_reward,
-        weight=1.5,
-        params={"target_radius": 0.10, "radial_std": 0.08, "axial_std": 0.07},
     )
     fingertip_wrap = RewTerm(
         func=mdp.right_fingertip_wrap_reward,
-        weight=45.0,
+        weight=8.0,
         params={
             "target_radius": CAN_RADIUS + 0.020,
             "radius_std": 0.070,
@@ -620,7 +730,7 @@ class CanRewardsCfg:
     )
     pregrasp_close = RewTerm(
         func=mdp.right_pregrasp_close_reward,
-        weight=10.0,
+        weight=4.0,
         params={
             "distance_threshold": 0.18,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
@@ -628,11 +738,11 @@ class CanRewardsCfg:
     )
     contact_grasp = RewTerm(
         func=mdp.right_contact_grasp_quality,
-        weight=80.0,
+        weight=30.0,
         params={
             "force_threshold": 0.02,
             "force_scale": 0.5,
-            "min_fingers": 2,
+            "min_fingers": 3,
             "target_radius": CAN_RADIUS + 0.020,
             "radius_std": 0.070,
             "axial_half_length": CAN_HEIGHT / 2.0 + 0.025,
@@ -641,7 +751,7 @@ class CanRewardsCfg:
     )
     arm_lift_progress = RewTerm(
         func=mdp.can_arm_lift_reward,
-        weight=220.0,
+        weight=60.0,
         params={
             "target_height": 0.07,
             "force_threshold": 0.02,
@@ -652,32 +762,9 @@ class CanRewardsCfg:
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
         },
     )
-    upright_after_lift = RewTerm(
-        func=mdp.can_uprightness_after_arm_lift,
-        weight=0.0,
-        params={
-            "min_lift_height": 0.05,
-            "force_threshold": 0.03,
-            "min_fingers": 4,
-            "max_palm_distance": 0.18,
-        },
-    )
-    arm_lower_place = RewTerm(
-        func=mdp.can_arm_lower_place_reward,
-        weight=0.0,
-        params={
-            "max_place_height": 0.035,
-            "linear_speed_std": 0.08,
-            "angular_speed_std": 0.25,
-            "min_lift_height": 0.055,
-            "force_threshold": 0.03,
-            "min_fingers": 4,
-            "max_palm_distance": 0.18,
-        },
-    )
     lift_success = RewTerm(
         func=mdp.can_is_lifted_when_contact_grasped,
-        weight=180.0,
+        weight=100.0,
         params={
             "minimal_height": 0.04,
             "force_threshold": 0.02,
@@ -687,20 +774,7 @@ class CanRewardsCfg:
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
         },
     )
-    ungrasped_lift = RewTerm(
-        func=mdp.can_ungrasped_lift_penalty,
-        weight=-100.0,
-        params={
-            "force_threshold": 0.02,
-            "min_fingers": 2,
-            "max_palm_distance": 0.18,
-            "min_lift_quality": 0.03,
-            "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
-        },
-    )
-    object_motion = RewTerm(func=mdp.can_object_motion_penalty, weight=-0.65)
-    task_time = RewTerm(func=mdp.task_time_penalty, weight=-0.02)
-    action_rate = RewTerm(func=base_mdp.action_rate_l2, weight=-1.5e-2)
+    action_rate = RewTerm(func=base_mdp.action_rate_l2, weight=-5.0e-3)
     joint_velocity = RewTerm(
         func=base_mdp.joint_vel_l2,
         weight=-5.0e-4,
@@ -714,7 +788,7 @@ class CanTerminationsCfg:
     success = DoneTerm(
         func=mdp.can_contact_lift_success,
         params={
-            "minimal_height": 0.055,
+            "minimal_height": 0.050,
             "force_threshold": 0.02,
             "min_fingers": 3,
             "max_palm_distance": 0.18,
@@ -758,6 +832,38 @@ class G1CanGraspIkEnvCfg(G1CanGraspEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        # IK-based actions are smoother and lower-dimensional, so use slightly
-        # longer episodes to let the policy reach, close, then lift.
-        self.episode_length_s = 12.0
+        # The acceptance target is a complete grasp-and-lift within 3-7 s.
+        # Eight seconds leaves a small timeout margin without rewarding stalls.
+        self.episode_length_s = 8.0
+
+
+def apply_can_curriculum_stage(env_cfg: G1CanGraspEnvCfg, stage: str) -> None:
+    """Apply a physics curriculum without changing observations or rewards."""
+
+    if stage not in CAN_CURRICULUM_STAGES:
+        raise ValueError(f"Unknown can curriculum stage '{stage}'. Expected one of {tuple(CAN_CURRICULUM_STAGES)}.")
+    stage_cfg = CAN_CURRICULUM_STAGES[stage]
+    env_cfg.scene.object.spawn.mass_props.mass = stage_cfg["mass"]
+    env_cfg.scene.object.spawn.physics_material.static_friction = stage_cfg["static_friction"]
+    env_cfg.scene.object.spawn.physics_material.dynamic_friction = stage_cfg["dynamic_friction"]
+    env_cfg.events.randomize_object.params["pose_range"].update(stage_cfg["pose_range"])
+
+
+def apply_can_lift_target(env_cfg: G1CanGraspIkEnvCfg, target_height: float) -> None:
+    """Set one consistent arm/object lift target without changing policy dimensions."""
+
+    if target_height <= 0.0:
+        raise ValueError(f"Lift target must be positive, got {target_height}.")
+
+    success_height = 0.88 * target_height
+    env_cfg.actions.right_palm.target_lift_height = target_height
+    # A chest-height lift needs more arm travel than the original 7 cm task.
+    # The bound remains conservative enough to avoid folding the arm through
+    # the torso while allowing the DLS prior to reach roughly 25 cm.
+    env_cfg.actions.right_palm.max_lift_joint_delta = min(
+        0.85,
+        max(0.40, 3.0 * target_height),
+    )
+    env_cfg.rewards.arm_lift_progress.params["target_height"] = target_height
+    env_cfg.rewards.lift_success.params["minimal_height"] = success_height
+    env_cfg.terminations.success.params["minimal_height"] = success_height
