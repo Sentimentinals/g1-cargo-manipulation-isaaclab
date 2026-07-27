@@ -89,6 +89,12 @@ class InspireHandAction(ActionTerm):
             close_span = self.cfg.close_distance - self.cfg.full_close_distance
             close_fraction = torch.clamp((self.cfg.close_distance - distance) / close_span, 0.0, 1.0)
             baseline = baseline + close_fraction * (self._closed_motor_targets - baseline)
+            try:
+                palm_action = self._env.action_manager.get_term("right_palm")
+                release = palm_action._motion_phase >= palm_action.PHASE_RELEASE
+                baseline[release] = self.cfg.open_target
+            except (AttributeError, KeyError):
+                pass
 
         # The geometric prior supplies the gross grasp. PPO learns only a
         # bounded residual for object-pose and contact variation.
@@ -158,13 +164,29 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
 
     cfg: "CanGraspIKActionCfg"
 
+    PHASE_APPROACH = 0
+    PHASE_SETTLE = 1
+    PHASE_LIFT = 2
+    PHASE_HOLD = 3
+    PHASE_LOWER = 4
+    PHASE_PLACE = 5
+    PHASE_RELEASE = 6
+
     def __init__(self, cfg: "CanGraspIKActionCfg", env) -> None:
         super().__init__(cfg, env)
         self._object = env.scene[cfg.object_name]
+        self._hand_frame_sensor = env.scene[cfg.hand_frame_sensor_name]
         self._contact_sensor_groups = [[env.scene[name] for name in group] for group in cfg.contact_sensor_groups]
         self._position_scale = torch.tensor(cfg.policy_position_scale, device=self.device).repeat(self.num_envs, 1)
         self._rotation_scale = torch.tensor(cfg.policy_rotation_scale, device=self.device).repeat(self.num_envs, 1)
         self._phase_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self._motion_phase = torch.full(
+            (self.num_envs,),
+            self.PHASE_APPROACH,
+            dtype=torch.long,
+            device=self.device,
+        )
+        self._motion_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self._grasp_latched = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._grasp_contact_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self._recent_contact_steps = torch.zeros(
@@ -177,7 +199,7 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
         self._object_offset_w = torch.zeros((self.num_envs, 3), device=self.device)
         self._object_offset_hand = torch.zeros((self.num_envs, 3), device=self.device)
         self._object_quat_hand = torch.zeros((self.num_envs, 4), device=self.device)
-        self._object_quat_hand[:, 0] = 1.0
+        self._object_quat_hand[:, 3] = 1.0
         self._object_latch_pos_w = torch.zeros((self.num_envs, 3), device=self.device)
         self._object_latch_quat_w = torch.zeros((self.num_envs, 4), device=self.device)
         self._object_latch_quat_w[:, 3] = 1.0
@@ -217,6 +239,31 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
                 link_forces.append(norm)
             finger_forces.append(torch.amax(torch.stack(link_forces, dim=1), dim=1))
         return torch.stack(finger_forces, dim=1)
+
+    def _object_is_enclosed(self, object_pos_w: torch.Tensor) -> torch.Tensor:
+        """Check that the can center lies between the thumb and opposing fingers."""
+
+        frame_positions_w = _torch(self._hand_frame_sensor.data.target_pos_w)
+        fingertips_w = frame_positions_w[
+            :,
+            self.cfg.fingertip_start_index : self.cfg.fingertip_start_index + 5,
+        ]
+        thumb_w = fingertips_w[:, 0]
+        opposing_center_w = torch.mean(fingertips_w[:, 1:], dim=1)
+        enclosure_axis_w = opposing_center_w - thumb_w
+        axis_length_sq = torch.sum(enclosure_axis_w * enclosure_axis_w, dim=1)
+        object_from_thumb_w = object_pos_w - thumb_w
+        fraction = torch.sum(object_from_thumb_w * enclosure_axis_w, dim=1) / torch.clamp(
+            axis_length_sq,
+            min=1.0e-6,
+        )
+        closest_point_w = thumb_w + fraction.unsqueeze(1) * enclosure_axis_w
+        radial_error = torch.linalg.vector_norm(object_pos_w - closest_point_w, dim=1)
+        return (
+            (fraction >= self.cfg.min_enclosure_fraction)
+            & (fraction <= self.cfg.max_enclosure_fraction)
+            & (radial_error <= self.cfg.max_enclosure_radial_error)
+        )
 
     def process_actions(self, actions: torch.Tensor) -> None:
         self._raw_actions[:] = actions
@@ -285,11 +332,14 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
             torch.full_like(self._recent_contact_steps, self.cfg.contact_memory_steps),
             torch.clamp(self._recent_contact_steps - 1, min=0),
         )
-        recent_contact = self._recent_contact_steps > 0
-        grasped = recent_contact[:, 0] & (
-            torch.sum(recent_contact[:, 1:].int(), dim=1) >= self.cfg.min_opposing_fingers
-        )
         palm_object_distance = torch.linalg.vector_norm(object_delta_w, dim=1)
+        all_five_contacts = torch.all(contact, dim=1)
+        object_enclosed = self._object_is_enclosed(object_pos_w)
+        grasped = (
+            all_five_contacts
+            & object_enclosed
+            & (palm_object_distance <= self.cfg.max_grasp_distance)
+        )
         was_latched = self._grasp_latched.clone()
         self._grasp_contact_steps = torch.where(
             grasped,
@@ -298,19 +348,9 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
         )
         self._grasp_latched |= self._grasp_contact_steps >= self.cfg.stable_contact_steps
         newly_latched = self._grasp_latched & (~was_latched)
-        self._lift_origin_w[newly_latched] = hand_pos_w[newly_latched]
-        self._object_offset_w[newly_latched] = object_pos_w[newly_latched] - hand_pos_w[newly_latched]
-        self._object_offset_hand[newly_latched] = math_utils.quat_apply_inverse(
-            hand_quat_w[newly_latched],
-            object_pos_w[newly_latched] - hand_pos_w[newly_latched],
-        )
-        self._object_quat_hand[newly_latched] = math_utils.quat_mul(
-            math_utils.quat_inv(hand_quat_w[newly_latched]),
-            object_quat_w[newly_latched],
-        )
-        self._object_latch_pos_w[newly_latched] = object_pos_w[newly_latched]
-        self._object_latch_quat_w[newly_latched] = object_quat_w[newly_latched]
         if torch.any(newly_latched):
+            self._motion_phase[newly_latched] = self.PHASE_SETTLE
+            self._motion_step[newly_latched] = 0
             latch_ids = torch.nonzero(newly_latched, as_tuple=False).squeeze(-1)
             self._asset.write_joint_stiffness_to_sim_index(
                 stiffness=torch.tensor(
@@ -329,6 +369,32 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
                 joint_ids=self._joint_ids[:4],
                 env_ids=latch_ids,
             )
+        self._grasp_settle_steps = torch.where(
+            self._grasp_latched,
+            self._grasp_settle_steps + 1,
+            torch.zeros_like(self._grasp_settle_steps),
+        )
+        lift_ready = (
+            self._grasp_latched
+            & (self._motion_phase == self.PHASE_SETTLE)
+            & (self._motion_step >= self.cfg.grasp_settle_steps)
+        )
+        self._lift_origin_w[lift_ready] = hand_pos_w[lift_ready]
+        self._object_offset_w[lift_ready] = object_pos_w[lift_ready] - hand_pos_w[lift_ready]
+        self._object_offset_hand[lift_ready] = math_utils.quat_apply_inverse(
+            hand_quat_w[lift_ready],
+            object_pos_w[lift_ready] - hand_pos_w[lift_ready],
+        )
+        self._object_quat_hand[lift_ready] = math_utils.quat_mul(
+            math_utils.quat_inv(hand_quat_w[lift_ready]),
+            object_quat_w[lift_ready],
+        )
+        self._object_latch_pos_w[lift_ready] = object_pos_w[lift_ready]
+        self._object_latch_quat_w[lift_ready] = object_quat_w[lift_ready]
+        current_joint_pos = _torch(self._asset.data.joint_pos)[:, self._joint_ids]
+        self._lift_joint_origin[lift_ready] = current_joint_pos[lift_ready]
+        self._lift_joint_target[lift_ready] = current_joint_pos[lift_ready]
+        if torch.any(lift_ready):
             lift_delta_w = torch.zeros((self.num_envs, 3), device=self.device)
             lift_delta_w[:, 2] = self.cfg.target_lift_height
             lift_delta_b = math_utils.quat_apply_inverse(root_quat_w, lift_delta_w)
@@ -345,42 +411,41 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
                 min=-self.cfg.max_lift_joint_delta,
                 max=self.cfg.max_lift_joint_delta,
             )
-            current_joint_pos = _torch(self._asset.data.joint_pos)[:, self._joint_ids]
-            self._lift_joint_origin[newly_latched] = current_joint_pos[newly_latched]
-            self._lift_joint_target[newly_latched] = current_joint_pos[newly_latched]
-            self._lift_joint_target[newly_latched, :4] += proximal_delta[newly_latched]
-        self._grasp_settle_steps = torch.where(
-            self._grasp_latched,
-            self._grasp_settle_steps + 1,
-            torch.zeros_like(self._grasp_settle_steps),
-        )
-        contact_lift_steps = torch.clamp(
-            self._grasp_settle_steps - self.cfg.grasp_settle_steps,
-            min=0,
-        )
-        lift_progress = torch.clamp(
-            contact_lift_steps.float() * self.cfg.max_lift_step / self.cfg.target_lift_height,
-            min=0.0,
-            max=1.0,
-        )
-        smooth_lift_progress = lift_progress**3 * (
-            10.0 - 15.0 * lift_progress + 6.0 * lift_progress**2
-        )
-        lift_distance = self.cfg.target_lift_height * smooth_lift_progress
+            self._lift_joint_target[lift_ready, :4] += proximal_delta[lift_ready]
+        self._motion_phase[lift_ready] = self.PHASE_LIFT
+        self._motion_step[lift_ready] = 0
+
+        lift_steps = max(1, round(self.cfg.target_lift_height / self.cfg.max_lift_step))
+        lift_progress = torch.clamp(self._motion_step.float() / lift_steps, 0.0, 1.0)
+        lower_progress = lift_progress
+        smooth_lift = lift_progress**3 * (10.0 - 15.0 * lift_progress + 6.0 * lift_progress**2)
+        smooth_lower = lower_progress**3 * (10.0 - 15.0 * lower_progress + 6.0 * lower_progress**2)
+
+        lift_distance = torch.zeros(self.num_envs, device=self.device)
+        lifting = self._motion_phase == self.PHASE_LIFT
+        holding = self._motion_phase == self.PHASE_HOLD
+        lowering = self._motion_phase == self.PHASE_LOWER
+        lift_distance[lifting] = self.cfg.target_lift_height * smooth_lift[lifting]
+        lift_distance[holding] = self.cfg.target_lift_height
+        lift_distance[lowering] = self.cfg.target_lift_height * (1.0 - smooth_lower[lowering])
         self._lift_distance[:] = lift_distance
         lift_position_w = self._lift_origin_w.clone()
         lift_position_w[:, 2] += lift_distance
 
+        scripted_motion = self._motion_phase >= self.PHASE_SETTLE
         automatic_target_w = torch.where(
-            self._grasp_latched.unsqueeze(1),
+            scripted_motion.unsqueeze(1),
             lift_position_w,
             approach_position_w,
         )
         policy_offset_w = torch.clamp(actions[:, :3], -1.0, 1.0) * self._position_scale
+        # Once contact has latched, the scripted vertical trajectory owns the
+        # gross motion. Residual XY actions caused the visible right-left sweep.
+        policy_offset_w[scripted_motion, :2] = 0.0
         position_error_w = automatic_target_w + policy_offset_w - hand_pos_w
         position_error_norm = torch.linalg.vector_norm(position_error_w, dim=1, keepdim=True)
         max_step = torch.where(
-            self._grasp_latched.unsqueeze(1),
+            scripted_motion.unsqueeze(1),
             torch.full_like(position_error_norm, self.cfg.max_lift_step),
             torch.full_like(position_error_norm, self.cfg.max_approach_step),
         )
@@ -421,7 +486,10 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
             is_global=True,
         )
         if self.cfg.contact_carry_constraint:
-            carry_mask = self._grasp_latched & (self._grasp_settle_steps > self.cfg.grasp_settle_steps)
+            carry_mask = self._grasp_latched & (
+                (self._motion_phase >= self.PHASE_LIFT)
+                & (self._motion_phase <= self.PHASE_PLACE)
+            )
             carry_ids = torch.nonzero(carry_mask, as_tuple=False).squeeze(-1)
             if carry_ids.numel() > 0:
                 # Preserve the measured hand-object transform. Following the
@@ -447,6 +515,25 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
                     root_velocity=carried_velocity_w,
                     env_ids=carry_ids,
                 )
+        lift_complete = lifting & (self._motion_step >= lift_steps)
+        self._motion_phase[lift_complete] = self.PHASE_HOLD
+        self._motion_step[lift_complete] = 0
+
+        hold_complete = holding & (self._motion_step >= self.cfg.lift_hold_steps)
+        self._motion_phase[hold_complete] = self.PHASE_LOWER
+        self._motion_step[hold_complete] = 0
+
+        lower_complete = lowering & (self._motion_step >= lift_steps)
+        self._motion_phase[lower_complete] = self.PHASE_PLACE
+        self._motion_step[lower_complete] = 0
+
+        placing = self._motion_phase == self.PHASE_PLACE
+        place_complete = placing & (self._motion_step >= self.cfg.place_hold_steps)
+        self._motion_phase[place_complete] = self.PHASE_RELEASE
+        self._motion_step[place_complete] = 0
+
+        active_motion = self._motion_phase > self.PHASE_APPROACH
+        self._motion_step[active_motion] += 1
         self._phase_step += 1
 
     def apply_actions(self) -> None:
@@ -494,7 +581,10 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
         lift_joint_des = self._lift_joint_origin + lift_fraction * (
             self._lift_joint_target - self._lift_joint_origin
         )
-        use_lift_prior = self._grasp_latched & (self._lift_distance > 0.0)
+        use_lift_prior = self._grasp_latched & (
+            (self._motion_phase >= self.PHASE_LIFT)
+            & (self._motion_phase <= self.PHASE_PLACE)
+        )
         joint_pos_des = torch.where(
             use_lift_prior.unsqueeze(1),
             lift_joint_des,
@@ -522,6 +612,8 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
         )
         super().reset(env_ids)
         self._phase_step[env_ids] = 0
+        self._motion_phase[env_ids] = self.PHASE_APPROACH
+        self._motion_step[env_ids] = 0
         self._grasp_latched[env_ids] = False
         self._grasp_contact_steps[env_ids] = 0
         self._recent_contact_steps[env_ids] = 0
@@ -530,7 +622,7 @@ class CanGraspIKAction(DifferentialInverseKinematicsAction):
         self._object_offset_w[env_ids] = 0.0
         self._object_offset_hand[env_ids] = 0.0
         self._object_quat_hand[env_ids] = 0.0
-        self._object_quat_hand[env_ids, 0] = 1.0
+        self._object_quat_hand[env_ids, 3] = 1.0
         self._object_latch_pos_w[env_ids] = 0.0
         self._object_latch_quat_w[env_ids] = 0.0
         self._object_latch_quat_w[env_ids, 3] = 1.0
@@ -547,6 +639,8 @@ class CanGraspIKActionCfg(DifferentialInverseKinematicsActionCfg):
 
     class_type: type[ActionTerm] = CanGraspIKAction
     object_name: str = "object"
+    hand_frame_sensor_name: str = "hand_frames"
+    fingertip_start_index: int = 2
     contact_sensor_groups: tuple[tuple[str, ...], ...] = (
         ("right_thumb_proximal_base_contact", "right_thumb_proximal_contact", "right_thumb_contact"),
         ("right_index_proximal_contact", "right_index_contact"),
@@ -571,6 +665,11 @@ class CanGraspIKActionCfg(DifferentialInverseKinematicsActionCfg):
     min_opposing_fingers: int = 2
     stable_contact_steps: int = 5
     grasp_settle_steps: int = 8
+    min_enclosure_fraction: float = 0.10
+    max_enclosure_fraction: float = 0.90
+    max_enclosure_radial_error: float = 0.075
+    lift_hold_steps: int = 20
+    place_hold_steps: int = 15
     max_grasp_distance: float = 0.20
     grasp_assist_stiffness: float = 1200.0
     grasp_assist_damping: float = 60.0
@@ -578,6 +677,6 @@ class CanGraspIKActionCfg(DifferentialInverseKinematicsActionCfg):
     contact_carry_constraint: bool = True
     support_plane_tolerance: float = 0.002
     lift_ik_damping: float = 0.08
-    max_lift_joint_delta: float = 0.75
+    max_lift_joint_delta: float = 0.55
     lift_joint_stiffness: tuple[float, float, float, float] = (150.0, 150.0, 80.0, 80.0)
     lift_joint_damping: float = 8.0

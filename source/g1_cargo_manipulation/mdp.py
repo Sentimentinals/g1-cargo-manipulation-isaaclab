@@ -827,7 +827,29 @@ def can_arm_lower_place_reward(
     ).float()
     linear_score = 1.0 - torch.tanh(torch.linalg.vector_norm(lin_vel, dim=1) / linear_speed_std)
     angular_score = 1.0 - torch.tanh(torch.linalg.vector_norm(ang_vel, dim=1) / angular_speed_std)
-    return object_uprightness(env, object_cfg) * placed_low * palm_near * was_lifted * linear_score * angular_score
+    return placed_low * palm_near * was_lifted * linear_score * angular_score
+
+
+def can_lift_lower_success(
+    env: ManagerBasedRLEnv,
+    max_place_height: float,
+    max_linear_speed: float,
+    max_angular_speed: float,
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+) -> torch.Tensor:
+    """Complete only after a latched lift has returned the can to the tray."""
+
+    object_: RigidObject = env.scene[object_cfg.name]
+    try:
+        palm_action = env.action_manager.get_term("right_palm")
+        sequence_complete = palm_action._motion_phase >= palm_action.PHASE_PLACE
+    except (AttributeError, KeyError):
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+    height = object_lift_height(env, object_cfg)
+    stable_linear = torch.linalg.vector_norm(_torch(object_.data.root_lin_vel_w), dim=1) < max_linear_speed
+    stable_angular = torch.linalg.vector_norm(_torch(object_.data.root_ang_vel_w), dim=1) < max_angular_speed
+    return sequence_complete & (height < max_place_height) & stable_linear & stable_angular
 
 
 def _can_was_five_finger_lifted(
@@ -857,13 +879,16 @@ def _can_was_five_finger_lifted(
     five_finger_lift = (
         (object_lift_height(env, object_cfg) > min_lift_height)
         & arm_lifted
-        & right_contact_grasp_gate(
-            env,
-            force_threshold=force_threshold,
-            min_fingers=min_fingers,
-            max_palm_distance=max_palm_distance,
-            object_cfg=object_cfg,
-            sensor_cfg=sensor_cfg,
+        & (
+            right_contact_grasp_gate(
+                env,
+                force_threshold=force_threshold,
+                min_fingers=min_fingers,
+                max_palm_distance=max_palm_distance,
+                object_cfg=object_cfg,
+                sensor_cfg=sensor_cfg,
+            )
+            | _right_grasp_latched(env)
         )
     )
     was_lifted |= five_finger_lift

@@ -227,6 +227,12 @@ try:
     min_fingertip_distance = torch.full((env.unwrapped.num_envs, 5), torch.inf, device=env.unwrapped.device)
     thumb_contact_seen = torch.zeros(env.unwrapped.num_envs, dtype=torch.bool, device=env.unwrapped.device)
     grasp_latched_seen = torch.zeros(env.unwrapped.num_envs, dtype=torch.bool, device=env.unwrapped.device)
+    first_contact_step = torch.full(
+        (env.unwrapped.num_envs,), -1, dtype=torch.long, device=env.unwrapped.device
+    )
+    first_latch_step = torch.full(
+        (env.unwrapped.num_envs,), -1, dtype=torch.long, device=env.unwrapped.device
+    )
     max_lift_height = torch.zeros(env.unwrapped.num_envs, device=env.unwrapped.device)
     initial_palm_z = task_mdp._right_hand_position(env.unwrapped)[:, 2].clone()
     max_palm_lift = torch.zeros(env.unwrapped.num_envs, device=env.unwrapped.device)
@@ -234,6 +240,9 @@ try:
     max_assist_force = torch.zeros(env.unwrapped.num_envs, device=env.unwrapped.device)
     max_phase_step = torch.zeros(env.unwrapped.num_envs, device=env.unwrapped.device)
     max_arm_lift_from_latch = torch.zeros(env.unwrapped.num_envs, device=env.unwrapped.device)
+    palm_xy_at_latch = torch.zeros((env.unwrapped.num_envs, 2), device=env.unwrapped.device)
+    lift_origin_captured = torch.zeros(env.unwrapped.num_envs, dtype=torch.bool, device=env.unwrapped.device)
+    max_palm_lateral_drift = torch.zeros(env.unwrapped.num_envs, device=env.unwrapped.device)
     termination_seen = {
         name: torch.zeros(env.unwrapped.num_envs, dtype=torch.bool, device=env.unwrapped.device)
         for name in ("success", "dropped", "pushed_away")
@@ -264,6 +273,8 @@ try:
                 max_contact_count[active] = torch.maximum(
                     max_contact_count[active], torch.sum(contact_state[active].float(), dim=1)
                 )
+                first_contact = active & (first_contact_step < 0) & torch.any(contact_state, dim=1)
+                first_contact_step[first_contact] = step_count
                 thumb_contact_seen[active] |= contact_state[active, 0]
                 contact_seen[active] |= contact_state[active]
                 min_fingertip_distance[active] = torch.minimum(
@@ -289,10 +300,29 @@ try:
                 )
                 newly_latched = active & palm_action._grasp_latched & (~latch_geometry_captured)
                 if torch.any(newly_latched):
+                    first_latch_step[newly_latched] = step_count
                     latch_geometry[newly_latched] = -task_mdp.right_fingertip_to_object(env.unwrapped).reshape(
                         env.unwrapped.num_envs, 5, 3
                     )[newly_latched]
                     latch_geometry_captured[newly_latched] = True
+                lift_ready = (
+                    active
+                    & palm_action._grasp_latched
+                    & (palm_action._grasp_settle_steps >= palm_action.cfg.grasp_settle_steps)
+                    & (~lift_origin_captured)
+                )
+                if torch.any(lift_ready):
+                    palm_xy_at_latch[lift_ready] = task_mdp._right_hand_position(env.unwrapped)[lift_ready, :2]
+                    lift_origin_captured[lift_ready] = True
+                lateral_drift = torch.linalg.vector_norm(
+                    task_mdp._right_hand_position(env.unwrapped)[:, :2] - palm_xy_at_latch,
+                    dim=1,
+                )
+                lift_active = latched_active & lift_origin_captured
+                max_palm_lateral_drift[lift_active] = torch.maximum(
+                    max_palm_lateral_drift[lift_active],
+                    lateral_drift[lift_active],
+                )
                 grasp_latched_seen[active] |= palm_action._grasp_latched[active]
                 episode_finished |= dones.bool()
             if hasattr(policy, "reset"):
@@ -319,17 +349,30 @@ try:
                 f"median={success_times.median().item():.2f}, "
                 f"max={success_times.max().item():.2f}"
             )
+        latched_mask = first_latch_step >= 0
+        if torch.any(latched_mask):
+            latch_times = (first_latch_step[latched_mask].float() + 1.0) * dt
+            contact_to_latch = (
+                first_latch_step[latched_mask] - first_contact_step[latched_mask]
+            ).float() * dt
+            print(
+                "[EVAL] latch_timing_s="
+                f"first_contact_to_latch_mean={contact_to_latch.mean().item():.2f}, "
+                f"episode_start_to_latch_mean={latch_times.mean().item():.2f}"
+            )
         print(
             "[EVAL] diagnostics="
             f"min_palm_distance_mean={min_palm_distance.mean().item():.4f}, "
             f"thumb_contact_seen={thumb_contact_seen.float().mean().item():.1%}, "
             f"three_finger_contact_seen={(max_contact_count >= 3).float().mean().item():.1%}, "
+            f"five_finger_contact_seen={(max_contact_count >= 5).float().mean().item():.1%}, "
             f"grasp_latched_seen={grasp_latched_seen.float().mean().item():.1%}, "
             f"max_lift_height_mean={max_lift_height.mean().item():.4f}, "
             f"max_palm_lift_mean={max_palm_lift.mean().item():.4f}, "
             f"max_latched_steps_mean={max_latched_steps.mean().item():.1f}, "
             f"max_phase_step_mean={max_phase_step.mean().item():.1f}, "
             f"max_arm_lift_from_latch_mean={max_arm_lift_from_latch.mean().item():.4f}, "
+            f"max_palm_lateral_drift_mean={max_palm_lateral_drift.mean().item():.4f}, "
             f"max_assist_force_mean={max_assist_force.mean().item():.2f}"
         )
         print(
@@ -342,20 +385,29 @@ try:
             task_mdp._right_hand_position(env.unwrapped)[:, 2]
             - palm_action._lift_origin_w[:, 2]
         )
-        success_height = env_cfg.terminations.success.params["minimal_height"]
-        direct_success = task_mdp.can_contact_lift_success(
-            env.unwrapped,
-            minimal_height=success_height,
-            force_threshold=0.02,
-            min_fingers=3,
-            max_palm_distance=0.18,
-            min_lift_quality=0.04,
-        )
+        success_params = env_cfg.terminations.success.params
+        if "minimal_height" in success_params:
+            direct_success = task_mdp.can_contact_lift_success(
+                env.unwrapped,
+                minimal_height=success_params["minimal_height"],
+                force_threshold=0.02,
+                min_fingers=3,
+                max_palm_distance=0.18,
+                min_lift_quality=0.04,
+            )
+        else:
+            direct_success = task_mdp.can_lift_lower_success(
+                env.unwrapped,
+                max_place_height=success_params["max_place_height"],
+                max_linear_speed=success_params["max_linear_speed"],
+                max_angular_speed=success_params["max_angular_speed"],
+            )
         print(
             "[EVAL] carry_state="
             f"support_z_mean={palm_action._object_support_z.mean().item():.4f}, "
             f"latch_z_mean={palm_action._object_latch_pos_w[:, 2].mean().item():.4f}, "
             f"lift_distance_mean={palm_action._lift_distance.mean().item():.4f}, "
+            f"motion_phase_mean={palm_action._motion_phase.float().mean().item():.1f}, "
             f"object_z_mean={object_z.mean().item():.4f}, "
             f"final_arm_lift_mean={final_arm_lift.mean().item():.4f}, "
             f"direct_success={direct_success.float().mean().item():.1%}"

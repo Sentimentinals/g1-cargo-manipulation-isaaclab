@@ -692,11 +692,15 @@ class CanIkActionsCfg:
         handoff_steps=24,
         grasp_standoff_distance=0.045,
         max_approach_step=0.010,
-        max_lift_step=0.0015,
-        max_lift_joint_delta=0.55,
+        max_lift_step=0.0025,
         contact_force_threshold=0.01,
+        # Latch requires simultaneous contact from all five fingers and the can
+        # center geometrically enclosed between thumb and opposing fingers.
+        contact_memory_steps=75,
+        min_opposing_fingers=4,
         stable_contact_steps=2,
-        grasp_settle_steps=6,
+        grasp_settle_steps=10,
+        max_grasp_distance=0.20,
         policy_rotation_scale=(0.0, 0.0, 0.0),
         scale=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
         controller=DifferentialIKControllerCfg(
@@ -712,7 +716,7 @@ class CanIkActionsCfg:
         alpha=0.35,
         max_delta=0.08,
         open_target=0.0,
-        action_scale=0.22,
+        action_scale=0.10,
         warmup_steps=50,
         auto_grasp=True,
         close_distance=0.180,
@@ -800,7 +804,7 @@ class CanRewardsCfg:
         params={
             "force_threshold": 0.02,
             "force_scale": 0.5,
-            "min_fingers": 3,
+            "min_fingers": 4,
             "target_radius": CAN_RADIUS + 0.020,
             "radius_std": 0.070,
             "axial_half_length": CAN_HEIGHT / 2.0 + 0.025,
@@ -814,7 +818,7 @@ class CanRewardsCfg:
             "target_height": 0.07,
             "force_threshold": 0.02,
             "force_scale": 0.5,
-            "min_fingers": 2,
+            "min_fingers": 4,
             "max_palm_distance": 0.18,
             "min_lift_quality": 0.03,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
@@ -826,10 +830,23 @@ class CanRewardsCfg:
         params={
             "minimal_height": 0.04,
             "force_threshold": 0.02,
-            "min_fingers": 3,
+            "min_fingers": 4,
             "max_palm_distance": 0.18,
             "min_lift_quality": 0.04,
             "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
+        },
+    )
+    arm_lower_place = RewTerm(
+        func=mdp.can_arm_lower_place_reward,
+        weight=80.0,
+        params={
+            "max_place_height": 0.018,
+            "linear_speed_std": 0.10,
+            "angular_speed_std": 0.50,
+            "min_lift_height": 0.050,
+            "force_threshold": 0.02,
+            "min_fingers": 4,
+            "max_palm_distance": 0.18,
         },
     )
     action_rate = RewTerm(func=base_mdp.action_rate_l2, weight=-5.0e-3)
@@ -844,14 +861,11 @@ class CanRewardsCfg:
 class CanTerminationsCfg:
     time_out = DoneTerm(func=base_mdp.time_out, time_out=True)
     success = DoneTerm(
-        func=mdp.can_contact_lift_success,
+        func=mdp.can_lift_lower_success,
         params={
-            "minimal_height": 0.050,
-            "force_threshold": 0.02,
-            "min_fingers": 3,
-            "max_palm_distance": 0.18,
-            "min_lift_quality": 0.04,
-            "hand_joint_cfg": SceneEntityCfg("robot", joint_names=RIGHT_HAND_JOINTS),
+            "max_place_height": 0.018,
+            "max_linear_speed": 0.12,
+            "max_angular_speed": 0.60,
         },
     )
     dropped = DoneTerm(func=mdp.object_dropped, params={"drop_distance": 0.08})
@@ -890,9 +904,8 @@ class G1CanGraspIkEnvCfg(G1CanGraspEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        # The acceptance target is a complete grasp-and-lift within 3-7 s.
-        # Eight seconds leaves a small timeout margin without rewarding stalls.
-        self.episode_length_s = 8.0
+        # Allow the complete approach, lift, short hold, and controlled return.
+        self.episode_length_s = 12.0
 
 
 def apply_can_curriculum_stage(env_cfg: G1CanGraspEnvCfg, stage: str) -> None:
@@ -913,8 +926,6 @@ def apply_can_lift_target(env_cfg: G1CanGraspIkEnvCfg, target_height: float) -> 
     if target_height <= 0.0:
         raise ValueError(f"Lift target must be positive, got {target_height}.")
 
-    success_height = 0.88 * target_height
     env_cfg.actions.right_palm.target_lift_height = target_height
     env_cfg.rewards.arm_lift_progress.params["target_height"] = target_height
-    env_cfg.rewards.lift_success.params["minimal_height"] = success_height
-    env_cfg.terminations.success.params["minimal_height"] = success_height
+    env_cfg.rewards.lift_success.params["minimal_height"] = 0.88 * target_height
